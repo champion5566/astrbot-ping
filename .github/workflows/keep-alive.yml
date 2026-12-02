@@ -27,6 +27,28 @@ jobs:
           deadline=$((SECONDS + 35 * 60))
           next_probe=$SECONDS
           failures=0
+          probes=0
+          previous_probe=-1
+          max_gap=0
+          {
+            echo '## Render keep-alive probes'
+            echo
+            echo "Trigger: $GITHUB_EVENT_NAME"
+            echo
+            echo '| UTC start | HTTP | curl exit | curl time_total (s) | Wall time (s) | Gap (s) | Max gap (s) |'
+            echo '| --- | --- | --- | --- | --- | --- | --- |'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          finish_summary() {
+            {
+              echo
+              echo "Probes: $probes. Failed probes: $failures. Maximum start-to-start gap: ${max_gap}s."
+              echo
+              echo 'The gap covers this run only. Cross-run coverage requires comparing multiple runs.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Keep-alive totals::probes=$probes failures=$failures max_gap_seconds=$max_gap"
+          }
+          trap finish_summary EXIT
           while (( SECONDS < deadline )); do
             remaining=$((deadline - SECONDS))
             request_budget=230
@@ -34,10 +56,31 @@ jobs:
               request_budget=$remaining
             fi
 
-            curl_exit=0
-            status=$(timeout "${request_budget}s" curl -fsS -L               --max-time 60 --retry 2               -o /dev/null -w "%{http_code}" -- "$RENDER_URL") || curl_exit=$?
+            probe_started=$SECONDS
             timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-            echo "$timestamp HTTP ${status:-000} curl_exit=$curl_exit"
+            gap=0
+            if (( previous_probe >= 0 )); then
+              gap=$((probe_started - previous_probe))
+            fi
+            previous_probe=$probe_started
+            if (( gap > max_gap )); then
+              max_gap=$gap
+            fi
+
+            curl_exit=0
+            metrics=$(timeout "${request_budget}s" curl -fsS -L \
+              --max-time 60 --retry 2 \
+              -o /dev/null -w "%{http_code} %{time_total}" -- "$RENDER_URL") || curl_exit=$?
+            read -r status time_total <<< "$metrics"
+            status=${status:-000}
+            time_total=${time_total:-unavailable}
+            elapsed=$((SECONDS - probe_started))
+            probes=$((probes + 1))
+            printf '| %s | %s | %s | %s | %s | %s | %s |\n' \
+              "$timestamp" "$status" "$curl_exit" "$time_total" "$elapsed" "$gap" "$max_gap" \
+              >> "$GITHUB_STEP_SUMMARY"
+            echo "$timestamp HTTP $status curl_exit=$curl_exit time_total=$time_total wall_seconds=$elapsed gap_seconds=$gap max_gap_seconds=$max_gap"
+            echo "::notice title=Keep-alive probe $probes::$timestamp HTTP=$status curl_exit=$curl_exit time_total=$time_total wall_seconds=$elapsed gap_seconds=$gap max_gap_seconds=$max_gap"
             if (( curl_exit != 0 )); then
               echo "::warning::Keep-alive request failed; continuing the loop."
               failures=$((failures + 1))
