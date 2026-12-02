@@ -36,17 +36,27 @@ jobs:
           runs_dir=$(mktemp -d)
           for state in in_progress queued; do
             gh api --paginate --slurp \
-              "repos/$GITHUB_REPOSITORY/actions/workflows/keep-alive.yml/runs?status=$state&per_page=100" \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/keep-alive.yml/runs?status=$state&per_page=100&guard_run=$GITHUB_RUN_ID" \
               > "$runs_dir/$state.json"
           done
-          blocker=$(jq -s --argjson self "$GITHUB_RUN_ID" --arg branch "$GITHUB_REF_NAME" '
-            [ .[][] | .workflow_runs[] ]
+          echo '[]' > "$runs_dir/parent.json"
+          if [[ "$RELAY_PARENT" =~ ^[0-9]+$ ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELAY_PARENT" \
+              | jq '[{workflow_runs: [.] }]' > "$runs_dir/parent.json"
+          fi
+          guard_candidates=$(jq -s '
+            [.[][] | .workflow_runs[]
+              | select(.status == "in_progress" or .status == "queued")]
             | unique_by(.id)
+          ' "$runs_dir/in_progress.json" "$runs_dir/queued.json" "$runs_dir/parent.json")
+          echo "Guard candidate IDs: $(jq -c '[.[].id]' <<< "$guard_candidates")"
+          blocker=$(jq --argjson self "$GITHUB_RUN_ID" --arg branch "$GITHUB_REF_NAME" '
+            .
             | map(select(.id < $self and .head_branch == $branch)
               | . + {age: (now - ((.run_started_at // .created_at) | fromdateiso8601))})
-            | map(select(.age >= 0 and .age <= 1200))
+            | map(select(.age >= -120 and .age <= 1200))
             | sort_by(.id) | .[0].id // empty
-          ' "$runs_dir/in_progress.json" "$runs_dir/queued.json")
+          ' <<< "$guard_candidates")
           if [[ -n "$blocker" ]]; then
             echo "已有活躍接力棒，本輪自動跳過。Run ID $blocker。" >> "$GITHUB_STEP_SUMMARY"
             echo "::notice title=Relay guard::Skipped because run $blocker holds a recent baton."
