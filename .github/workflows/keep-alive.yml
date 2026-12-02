@@ -2,25 +2,21 @@ name: AstrBot LINE keep-alive
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/20 * * * *'
   workflow_dispatch:
 
 permissions: {}
 
-concurrency:
-  group: astrbot-line-keep-alive
-  cancel-in-progress: false
-
+# Separate runs overlap so a delayed schedule can use the previous run's coverage.
 jobs:
   keep-alive:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 40
     steps:
-      - name: Probe Render and recover on repeated failure
+      - name: Keep Render active for 35 minutes
         shell: bash
         env:
           RENDER_URL: ${{ secrets.RENDER }}
-          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
           RENDER_URL=$(python3 -c 'import os; print(os.environ["RENDER_URL"].strip())')
           if [[ -z "$RENDER_URL" ]]; then
@@ -28,30 +24,37 @@ jobs:
             exit 1
           fi
 
-          for attempt in 1 2; do
-            curl_exit=0
-            status=$(curl -L -s -o /dev/null -w "%{http_code}" --max-time 60 -- "$RENDER_URL") || curl_exit=$?
-            if [[ "$curl_exit" == 0 && ( "$status" == 200 || "$status" == 302 ) ]]; then
-              echo "AstrBot keep-alive succeeded (HTTP $status, attempt $attempt)."
-              exit 0
+          deadline=$((SECONDS + 35 * 60))
+          next_probe=$SECONDS
+          failures=0
+          while (( SECONDS < deadline )); do
+            remaining=$((deadline - SECONDS))
+            request_budget=230
+            if (( remaining < request_budget )); then
+              request_budget=$remaining
             fi
 
-            echo "::warning::AstrBot probe failed (HTTP ${status:-000}, curl exit $curl_exit, attempt $attempt)."
-            if [[ "$attempt" == 1 ]]; then
-              sleep 15
+            curl_exit=0
+            status=$(timeout "${request_budget}s" curl -fsS -L               --max-time 60 --retry 2               -o /dev/null -w "%{http_code}" -- "$RENDER_URL") || curl_exit=$?
+            timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+            echo "$timestamp HTTP ${status:-000} curl_exit=$curl_exit"
+            if (( curl_exit != 0 )); then
+              echo "::warning::Keep-alive request failed; continuing the loop."
+              failures=$((failures + 1))
+            fi
+
+            # Measure the four-minute cadence from probe starts, including request time.
+            next_probe=$((next_probe + 240))
+            if (( next_probe > deadline )); then
+              next_probe=$deadline
+            fi
+            wait_seconds=$((next_probe - SECONDS))
+            if (( wait_seconds > 0 )); then
+              sleep "$wait_seconds"
             fi
           done
 
-          if [[ -n "$RENDER_DEPLOY_HOOK_URL" ]]; then
-            if hook_status=$(curl -X POST -s -o /dev/null -w "%{http_code}" --max-time 60 -- "$RENDER_DEPLOY_HOOK_URL") &&
-              [[ "$hook_status" == 2[0-9][0-9] ]]; then
-              echo "Render accepted the redeploy request (HTTP $hook_status)."
-            else
-              echo "::warning::Render deploy hook failed (HTTP ${hook_status:-000})."
-            fi
-          else
-            echo "Render deploy hook is unconfigured."
+          echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Completed 35-minute keep-alive loop; failed probes=$failures."
+          if (( failures > 0 )); then
+            exit 1
           fi
-
-          echo "::error::AstrBot probes failed after two attempts."
-          exit 1
