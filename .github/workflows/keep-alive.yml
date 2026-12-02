@@ -1,0 +1,55 @@
+name: AstrBot LINE keep-alive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: astrbot-line-keep-alive
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe Render and recover on repeated failure
+        shell: bash
+        env:
+          RENDER_URL: ${{ secrets.RENDER }}
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [[ -z "$RENDER_URL" ]]; then
+            echo "::error::Missing required RENDER secret."
+            exit 1
+          fi
+
+          for attempt in 1 2; do
+            if status=$(curl -L -s -o /dev/null -w "%{http_code}" --max-time 60 -- "$RENDER_URL") &&
+              [[ "$status" == 200 || "$status" == 302 ]]; then
+              echo "AstrBot keep-alive succeeded (HTTP $status, attempt $attempt)."
+              exit 0
+            fi
+
+            echo "::warning::AstrBot probe failed (HTTP ${status:-000}, attempt $attempt)."
+            if [[ "$attempt" == 1 ]]; then
+              sleep 15
+            fi
+          done
+
+          if [[ -n "$RENDER_DEPLOY_HOOK_URL" ]]; then
+            if hook_status=$(curl -X POST -s -o /dev/null -w "%{http_code}" --max-time 60 -- "$RENDER_DEPLOY_HOOK_URL") &&
+              [[ "$hook_status" == 2[0-9][0-9] ]]; then
+              echo "Render accepted the redeploy request (HTTP $hook_status)."
+            else
+              echo "::warning::Render deploy hook failed (HTTP ${hook_status:-000})."
+            fi
+          else
+            echo "Render deploy hook is unconfigured."
+          fi
+
+          echo "::error::AstrBot probes failed after two attempts."
+          exit 1
