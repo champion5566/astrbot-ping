@@ -22,19 +22,21 @@ jobs:
           RENDER_URL: ${{ secrets.RENDER }}
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
+          RENDER_URL=$(python3 -c 'import os; print(os.environ["RENDER_URL"].strip())')
           if [[ -z "$RENDER_URL" ]]; then
             echo "::error::Missing required RENDER secret."
             exit 1
           fi
 
           for attempt in 1 2; do
-            if status=$(curl -L -s -o /dev/null -w "%{http_code}" --max-time 60 -- "$RENDER_URL") &&
-              [[ "$status" == 200 || "$status" == 302 ]]; then
+            curl_exit=0
+            status=$(curl -L -s -o /dev/null -w "%{http_code}" --max-time 60 -- "$RENDER_URL") || curl_exit=$?
+            if [[ "$curl_exit" == 0 && ( "$status" == 200 || "$status" == 302 ) ]]; then
               echo "AstrBot keep-alive succeeded (HTTP $status, attempt $attempt)."
               exit 0
             fi
 
-            echo "::warning::AstrBot probe failed (HTTP ${status:-000}, attempt $attempt)."
+            echo "::warning::AstrBot probe failed (HTTP ${status:-000}, curl exit $curl_exit, attempt $attempt)."
             if [[ "$attempt" == 1 ]]; then
               sleep 15
             fi
